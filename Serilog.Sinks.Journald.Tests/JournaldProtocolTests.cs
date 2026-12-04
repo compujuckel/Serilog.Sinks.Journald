@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Net.Sockets;
 using System.Text;
 using Serilog.Core;
@@ -52,7 +53,7 @@ public sealed class JournaldProtocolTests : IDisposable
 
         var length = new byte[8];
         BinaryPrimitives.WriteUInt64LittleEndian(length, 5);
-        byte[] expected = [.. Encoding.ASCII.GetBytes("PRIORITY=6\nMESSAGE\n"), .. length, .. "Hello\nMESSAGE_TEMPLATE=Hello\n"u8.ToArray()];
+        byte[] expected = [.. Encoding.ASCII.GetBytes("PRIORITY=6\nMESSAGE\n"), .. length, .. "Hello\nMESSAGE_TEMPLATE\n\x05\0\0\0\0\0\0\0Hello\n"u8.ToArray()];
         Assert.Equal(expected, Receive());
     }
 
@@ -71,6 +72,7 @@ public sealed class JournaldProtocolTests : IDisposable
     }
 
     [Fact]
+    // TODO this test no longer makes sense since we always use length-prefixed properties
     public void FieldWithoutNewlineUsesAssignmentSerialization()
     {
         using var sink = CreateSink();
@@ -79,10 +81,10 @@ public sealed class JournaldProtocolTests : IDisposable
         logger.ForContext("greeting", "hello").Information("message");
 
         var raw = Receive();
-        AssertContainsBytes(raw, "GREETING=hello\n"u8.ToArray());
+        AssertContainsBytes(raw, "GREETING\n\x05\0\0\0\0\0\0\0hello\n"u8.ToArray());
 
         var field = ParseDatagram(raw).Single(f => f.Name == "GREETING");
-        Assert.False(field.Binary);
+        Assert.True(field.Binary);
         Assert.Equal("hello", Encoding.UTF8.GetString(field.Value));
     }
 
@@ -106,6 +108,7 @@ public sealed class JournaldProtocolTests : IDisposable
     }
 
     [Fact]
+    // TODO this test no longer makes sense since we always use length-prefixed properties
     public void EmptyValueIsSentAsAssignmentWithNoValue()
     {
         using var sink = CreateSink();
@@ -114,7 +117,7 @@ public sealed class JournaldProtocolTests : IDisposable
         logger.ForContext("empty", "").Information("message");
 
         var raw = Receive();
-        AssertContainsBytes(raw, "EMPTY=\n"u8.ToArray());
+        AssertContainsBytes(raw, "EMPTY\n\0\0\0\0\0\0\0\0\n"u8.ToArray());
         Assert.Empty(GetSingleField(ParseDatagram(raw), "EMPTY").Value);
     }
 
@@ -390,7 +393,7 @@ public sealed class JournaldProtocolTests : IDisposable
 
         var raw = Receive();
         var field = GetSingleField(ParseDatagram(raw), "PAYLOAD");
-        Assert.False(field.Binary);
+        Assert.True(field.Binary);
         Assert.Equal(value, Encoding.UTF8.GetString(field.Value));
     }
 
@@ -479,6 +482,181 @@ public sealed class JournaldProtocolTests : IDisposable
         {
             Assert.Equal(value, GetSingleValue(fields, $"PROP{i}"));
         }
+    }
+
+    public static TheoryData<object, string> UnusualNumberCases => new()
+    {
+        { double.NaN, "NaN" },
+        { double.PositiveInfinity, "Infinity" },
+        { double.NegativeInfinity, "-Infinity" },
+        { -0.0, "-0" },
+        { 1e-7, "1E-07" },
+        { double.Epsilon, "5E-324" },
+        { double.MaxValue, "1.7976931348623157E+308" },
+        { 0.1f, "0.1" },
+        { 1.20m, "1.20" },
+        { decimal.MaxValue, "79228162514264337593543950335" },
+        { long.MinValue, "-9223372036854775808" },
+        { ulong.MaxValue, "18446744073709551615" },
+        { (sbyte)-128, "-128" },
+        { (byte)255, "255" },
+    };
+
+    [Theory]
+    [MemberData(nameof(UnusualNumberCases))]
+    public void UnusualNumberFormatsAreSentAsInvariantText(object value, string expected)
+    {
+        Assert.Equal(expected, GetSingleValue(SendProperty("number", value), "NUMBER"));
+    }
+
+    [Fact]
+    public void NumbersAreFormattedInvariantlyRegardlessOfCurrentCulture()
+    {
+        var originalCulture = CultureInfo.CurrentCulture;
+        CultureInfo.CurrentCulture = new CultureInfo("de-DE");
+        List<JournalField> fields;
+        try
+        {
+            fields = SendProperty("amount", 1234.5);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = originalCulture;
+        }
+
+        Assert.Equal("1234.5", GetSingleValue(fields, "AMOUNT"));
+    }
+
+    public static TheoryData<object, string> DateTimeCases => new()
+    {
+        { new DateTime(2026, 12, 3, 23, 19, 5, DateTimeKind.Unspecified), "2026-12-03T23:19:05.0000000" },
+        { new DateTime(2026, 12, 3, 23, 19, 5, DateTimeKind.Utc), "2026-12-03T23:19:05.0000000Z" },
+        { new DateTime(2026, 12, 3, 23, 19, 5, 123, DateTimeKind.Unspecified).AddTicks(4567), "2026-12-03T23:19:05.1234567" },
+        { new DateTimeOffset(2026, 12, 3, 23, 19, 5, TimeSpan.Zero), "2026-12-03T23:19:05.0000000+00:00" },
+        { new DateTimeOffset(2026, 12, 3, 23, 19, 5, TimeSpan.FromHours(5.5)), "2026-12-03T23:19:05.0000000+05:30" },
+        { new DateTimeOffset(2026, 12, 3, 23, 19, 5, TimeSpan.FromHours(-8)), "2026-12-03T23:19:05.0000000-08:00" },
+        { new DateOnly(2026, 12, 3), "2026-12-03" },
+        { new TimeOnly(23, 19, 5), "23:19:05.0000000" },
+    };
+
+    [Theory]
+    [MemberData(nameof(DateTimeCases))]
+    public void DateTimeValuesAreSentAsIso8601WithOrWithoutOffset(object value, string expected)
+    {
+        Assert.Equal(expected, GetSingleValue(SendProperty("when", value), "WHEN"));
+    }
+
+    [Fact]
+    public void LocalDateTimeIsSentWithLocalOffset()
+    {
+        var value = new DateTime(2026, 12, 3, 23, 19, 5, DateTimeKind.Local);
+        var expected = new DateTimeOffset(value).ToString("O", CultureInfo.InvariantCulture);
+
+        Assert.Equal(expected, GetSingleValue(SendProperty("when", value), "WHEN"));
+    }
+
+    [Fact]
+    public void DateTimeOffsetKeepsItsOffsetWhenSent()
+    {
+        var value = new DateTimeOffset(2026, 12, 3, 23, 19, 5, TimeSpan.FromHours(5.5));
+        var text = GetSingleValue(SendProperty("when", value), "WHEN");
+
+        var parsed = DateTimeOffset.ParseExact(text, "O", CultureInfo.InvariantCulture);
+        Assert.Equal(value, parsed);
+        Assert.Equal(TimeSpan.FromHours(5.5), parsed.Offset);
+    }
+
+    [Fact]
+    public void ArrayValueIsSentAsSequence()
+    {
+        Assert.Equal("[1,2,3]", GetSingleValue(SendProperty("values", new[] { 1, 2, 3 }, destructureObjects: true), "VALUES"));
+    }
+
+    [Fact]
+    public void StringArrayValueIsSentAsSequence()
+    {
+        Assert.Equal("[\"abc\",\"def\"]", GetSingleValue(SendProperty("values", new[] { "abc", "def" }, destructureObjects: true), "VALUES"));
+    }
+
+    [Fact]
+    public void EmptyArrayValueIsSentAsEmptySequence()
+    {
+        Assert.Equal("[]", GetSingleValue(SendProperty("values", Array.Empty<int>(), destructureObjects: true), "VALUES"));
+    }
+
+    [Fact]
+    public void NestedArrayValueIsSentAsNestedSequence()
+    {
+        var value = new[] { new[] { 1, 2 }, new[] { 3 } };
+
+        Assert.Equal("[[1,2],[3]]", GetSingleValue(SendProperty("values", value, destructureObjects: true), "VALUES"));
+    }
+
+    [Fact]
+    public void ArrayValueContainingNewlineKeepsFramingIntact()
+    {
+        using var sink = CreateSink();
+        var logger = CreateLogger(sink);
+
+        logger
+            .ForContext("values", new[] { "a\nb", "c" }, destructureObjects: true)
+            .ForContext("after", "x")
+            .Information("message");
+
+        var fields = ParseDatagram(Receive());
+        Assert.True(GetSingleField(fields, "VALUES").Binary);
+        Assert.Equal("[\"a\\nb\",\"c\"]", GetSingleValue(fields, "VALUES"));
+        Assert.Equal("x", GetSingleValue(fields, "AFTER"));
+    }
+
+    [Fact]
+    public void DictionaryValueIsSentAsMapping()
+    {
+        var value = new Dictionary<string, int> { ["a"] = 1, ["b"] = 2 };
+
+        Assert.Equal("{\"a\":1,\"b\":2}", GetSingleValue(SendProperty("values", value, destructureObjects: true), "VALUES"));
+    }
+
+    [Fact]
+    public void EmptyDictionaryValueIsSentAsEmptyMapping()
+    {
+        var value = new Dictionary<string, int>();
+
+        Assert.Equal("{}", GetSingleValue(SendProperty("values", value, destructureObjects: true), "VALUES"));
+    }
+
+    [Fact]
+    public void DictionaryWithNonStringKeysIsSentAsMapping()
+    {
+        var value = new Dictionary<int, string> { [1] = "one" };
+
+        Assert.Equal("{\"1\":\"one\"}", GetSingleValue(SendProperty("values", value, destructureObjects: true), "VALUES"));
+    }
+
+    [Fact]
+    public void DictionaryValueContainingNewlineKeepsFramingIntact()
+    {
+        using var sink = CreateSink();
+        var logger = CreateLogger(sink);
+        var value = new Dictionary<string, string> { ["multi"] = "l1\nl2" };
+
+        logger
+            .ForContext("values", value, destructureObjects: true)
+            .ForContext("after", "x")
+            .Information("message");
+
+        var fields = ParseDatagram(Receive());
+        Assert.True(GetSingleField(fields, "VALUES").Binary);
+        Assert.Equal("{\"multi\":\"l1\\nl2\"}", GetSingleValue(fields, "VALUES"));
+        Assert.Equal("x", GetSingleValue(fields, "AFTER"));
+    }
+
+    private List<JournalField> SendProperty(string name, object? value, bool destructureObjects = false)
+    {
+        using var sink = CreateSink();
+        CreateLogger(sink).ForContext(name, value, destructureObjects).Information("message");
+
+        return ParseDatagram(Receive());
     }
 
     private static string CreateMixedText(int length)

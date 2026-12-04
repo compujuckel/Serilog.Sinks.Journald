@@ -2,12 +2,11 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Globalization;
 using System.Net.Sockets;
-using System.Text;
-using DotNext.Buffers;
 using Serilog.Core;
 using Serilog.Debugging;
 using Serilog.Events;
 using Serilog.Formatting.Display;
+using Serilog.Formatting.Json;
 
 
 namespace Serilog.Sinks.Journald;
@@ -19,21 +18,20 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
 {
     private const string JournalSocketPath = "/run/systemd/journal/socket";
     private const int MaxFieldNameLength = 64;
-    private const int MaxStackPayloadLength = 512;
 
     [ThreadStatic]
     private static Utf8BufferTextWriter? _cachedWriter;
 
     private static readonly MessageTemplateTextFormatter MessageFormatter = new("{Message:lj}", CultureInfo.InvariantCulture);
+    private static readonly JsonValueFormatter JsonFormatter = new();
 
     private readonly Socket? _socket;
 
     /// <summary>
     /// Creates a sink that connects to the journald socket at <c>/run/systemd/journal/socket</c>.
+    /// If journald is not reachable (for example in containers, WSL, macOS or non-systemd distributions),
+    /// the failure is reported to <see cref="SelfLog"/> and the sink silently discards all events.
     /// </summary>
-    /// <remarks>
-    /// If the socket cannot be reached, the problem is reported through <see cref="SelfLog"/> and events are discarded.
-    /// </remarks>
     public SerilogJournaldSink()
         : this(JournalSocketPath)
     {
@@ -41,18 +39,17 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
 
     internal SerilogJournaldSink(string socketPath)
     {
-        var socket = new Socket(AddressFamily.Unix, SocketType.Dgram, ProtocolType.Unspecified);
-
+        Socket? socket = null;
         try
         {
-            var endpoint = new UnixDomainSocketEndPoint(socketPath);
-            socket.Connect(endpoint);
+            socket = new Socket(AddressFamily.Unix, SocketType.Dgram, ProtocolType.Unspecified);
+            socket.Connect(new UnixDomainSocketEndPoint(socketPath));
             _socket = socket;
         }
-        catch (Exception e)
+        catch (Exception ex)
         {
-            SelfLog.WriteLine("Unable to connect to journald socket: {0}", e.Message);
-            socket.Dispose();
+            socket?.Dispose();
+            SelfLog.WriteLine("Serilog.Sinks.Journald: unable to connect to the journald socket '{0}', events will be discarded: {1}", socketPath, ex);
         }
     }
 
@@ -156,79 +153,81 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
             || name.SequenceEqual("MESSAGE_TEMPLATE"u8);
     }
 
-    private static string RenderValue(LogEventPropertyValue value)
+    private static void WriteField(Utf8BufferTextWriter writer, ReadOnlySpan<byte> name, LogEventPropertyValue value)
     {
-        return value switch
+        var buffer = writer.Output;
+        var messageStartPosition = StartProperty(buffer, name);
+        
+        if (value is ScalarValue { Value: IUtf8SpanFormattable formattable })
         {
-            ScalarValue { Value: string text } => text,
-            ScalarValue { Value: IFormattable formattable } => formattable.ToString(null, CultureInfo.InvariantCulture),
-            ScalarValue { Value: var other } => other?.ToString() ?? "null",
-            _ => value.ToString()
-        };
-    }
-
-    private static void WriteField(PoolingArrayBufferWriter<byte> buffer, ReadOnlySpan<byte> name, LogEventPropertyValue value)
-    {
-        Span<byte> utf8 = stackalloc byte[MaxStackPayloadLength];
-
-        if (value is ScalarValue { Value: string text })
-        {
-            WriteText(buffer, name, text);
-        }
-        else if (value is ScalarValue { Value: IUtf8SpanFormattable formattable } && formattable.TryFormat(utf8, out var bytesWritten, default, CultureInfo.InvariantCulture))
-        {
-            WriteUtf8(buffer, name, utf8[..bytesWritten]);
-        }
-        else
-        {
-            var rendered = RenderValue(value);
-            WriteText(buffer, name, rendered);
-            GC.KeepAlive(rendered);
-        }
-    }
-
-    private static void WriteText(PoolingArrayBufferWriter<byte> buffer, ReadOnlySpan<byte> name, ReadOnlySpan<char> text)
-    {
-        var byteCount = Encoding.UTF8.GetByteCount(text);
-        var rented = byteCount > MaxStackPayloadLength ? ArrayPool<byte>.Shared.Rent(byteCount) : null;
-        var payload = rented is null ? stackalloc byte[byteCount] : rented.AsSpan(0, byteCount);
-
-        try
-        {
-            Encoding.UTF8.GetBytes(text, payload);
-            WriteUtf8(buffer, name, payload);
-        }
-        finally
-        {
-            if (rented is not null)
+            var isDate = formattable is DateOnly or DateTime or DateTimeOffset or TimeOnly;
+            var span = writer.Output.GetSpan(36); // large enough to fit ISO 8601 timestamp (DateTimeOffset.ToString("O"))
+            if (formattable.TryFormat(span, out var bytesWritten, isDate ? "O" : null, CultureInfo.InvariantCulture))
             {
-                ArrayPool<byte>.Shared.Return(rented);
+                writer.Output.Advance(bytesWritten);
+                goto Finish;
             }
         }
-    }
-
-    private static void WriteUtf8(PoolingArrayBufferWriter<byte> buffer, ReadOnlySpan<byte> name, ReadOnlySpan<byte> payload)
-    {
-        buffer.Write(name);
-
-        if (payload.Contains((byte)'\n'))
+        
+        if (value is ScalarValue)
         {
-            buffer.Write("\n"u8);
-            Span<byte> length = stackalloc byte[sizeof(ulong)];
-            BinaryPrimitives.WriteUInt64LittleEndian(length, (ulong)payload.Length);
-            buffer.Write(length);
+            var isString = value is ScalarValue { Value: string };
+            value.Render(writer, isString ? "l" : null, CultureInfo.InvariantCulture);
         }
         else
         {
-            buffer.Write("="u8);
+            JsonFormatter.Format(value, writer);
         }
 
-        buffer.Write(payload);
+        writer.Flush();
+        
+        Finish:
+        EndProperty(buffer, messageStartPosition);
+    }
+
+    private static int StartProperty(ArrayBufferWriter<byte> buffer, ReadOnlySpan<byte> name)
+    {
+        buffer.Write(name);
+        buffer.Write("\n\0\0\0\0\0\0\0\0"u8);
+
+        return buffer.WrittenCount;
+    }
+
+    private static void EndProperty(ArrayBufferWriter<byte> buffer, int messageStartPosition)
+    {
+        var msgLength = buffer.WrittenCount - messageStartPosition;
         buffer.Write("\n"u8);
+        BinaryPrimitives.WriteUInt64LittleEndian(buffer.WrittenArray.AsSpan(messageStartPosition - 8, 8), (ulong)msgLength);
+    }
+
+    private static void WritePropertyString(Utf8BufferTextWriter writer, ReadOnlySpan<byte> name, ReadOnlySpan<char> text)
+    {
+        var messageStartPosition = StartProperty(writer.Output, name);
+        writer.Write(text);
+        writer.Flush();
+        EndProperty(writer.Output, messageStartPosition);
+    }
+
+    private static void WriteMessage(Utf8BufferTextWriter writer, LogEvent logEvent, string? exception)
+    {
+        var messageStartPosition = StartProperty(writer.Output, "MESSAGE"u8);
+        
+        MessageFormatter.Format(logEvent, writer);
+        
+        if (exception is not null)
+        {
+            writer.Write('\n');
+            writer.Write(exception);
+        }
+
+        writer.Flush();
+        
+        EndProperty(writer.Output, messageStartPosition);
     }
 
     /// <summary>
-    /// Sends a log event to the journal as a single datagram.
+    /// Sends a log event to the journal as a single datagram. Does nothing if the sink could not connect to journald;
+    /// send failures are thrown so that Serilog can report them to <see cref="SelfLog"/>.
     /// </summary>
     /// <param name="logEvent">The log event to write.</param>
     public void Emit(LogEvent logEvent)
@@ -236,7 +235,7 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
         var socket = _socket;
         if (socket is null) return;
 
-        var writer = _cachedWriter ?? new Utf8BufferTextWriter(new PoolingArrayBufferWriter<byte>());
+        var writer = _cachedWriter ?? new Utf8BufferTextWriter(new ArrayBufferWriter<byte>());
         _cachedWriter = null;
 
         try
@@ -257,32 +256,16 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
         buffer.Write("PRIORITY="u8);
         buffer.Write([MapPriority(logEvent.Level)]);
         buffer.Write("\n"u8);
-        buffer.Write("MESSAGE\n\0\0\0\0\0\0\0\0"u8);
-        var msgStartPos = buffer.WrittenCount;
-
-        MessageFormatter.Format(logEvent, writer);
 
         var exception = logEvent.Exception?.ToString();
-        if (exception is not null)
-        {
-            writer.Write('\n');
-            writer.Write(exception);
-        }
-
-        writer.Flush();
-
-        var msgLength = buffer.WrittenCount - msgStartPos;
-
-        buffer.Write("\n"u8);
-
-        BinaryPrimitives.WriteUInt64LittleEndian(buffer.WrittenArray.AsSpan(msgStartPos - 8, 8), (ulong)msgLength);
+        WriteMessage(writer, logEvent, exception);
         
         if (exception is not null)
         {
-            WriteText(buffer, "EXCEPTION"u8, exception);
+            WritePropertyString(writer, "EXCEPTION"u8, exception);
         }
 
-        WriteText(buffer, "MESSAGE_TEMPLATE"u8, logEvent.MessageTemplate.Text);
+        WritePropertyString(writer, "MESSAGE_TEMPLATE"u8, logEvent.MessageTemplate.Text);
 
         Span<byte> fieldName = stackalloc byte[MaxFieldNameLength + 1];
         foreach (var property in logEvent.Properties)
@@ -291,18 +274,11 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
             var name = fieldName[..length];
             if (length > 0 && !IsReservedFieldName(name))
             {
-                WriteField(buffer, name, property.Value);
+                WriteField(writer, name, property.Value);
             }
         }
 
-        try
-        {
-            socket.Send(buffer.WrittenMemory.Span);
-        }
-        catch (Exception e)
-        {
-            SelfLog.WriteLine("Unable to send log event to journald socket: {0}", e.Message);
-        }
+        socket.Send(buffer.WrittenMemory.Span);
     }
 
     /// <summary>

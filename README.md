@@ -73,7 +73,6 @@ Outside systemd, or when stderr has been redirected, the check returns `false` a
 ## Requirements
 
 - Linux with systemd-journald, which listens on `/run/systemd/journal/socket`.
-- If the socket cannot be reached, the sink reports the problem through `Serilog.Debugging.SelfLog` and does not throw.
 
 ## License
 

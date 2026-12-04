@@ -40,7 +40,7 @@ public sealed class SerilogJournaldSinkFailureTests : IDisposable
     }
 
     [Fact]
-    public void EmitIsNoOpWhenSocketBecomesUnreachable()
+    public void EmitThrowsWhenSocketBecomesUnreachable()
     {
         var serverPath = Path.Combine(Path.GetTempPath(), $"journald-gone-{Guid.NewGuid():N}.sock");
         var server = new Socket(AddressFamily.Unix, SocketType.Dgram, ProtocolType.Unspecified);
@@ -52,9 +52,7 @@ public sealed class SerilogJournaldSinkFailureTests : IDisposable
             server.Dispose();
 
             var logEvent = new LogEvent(DateTimeOffset.UtcNow, LogEventLevel.Information, null, MessageTemplate.Empty, []);
-            var exception = Record.Exception(() => sink.Emit(logEvent));
-
-            Assert.Null(exception);
+            Assert.ThrowsAny<SocketException>(() => sink.Emit(logEvent));
         }
         finally
         {

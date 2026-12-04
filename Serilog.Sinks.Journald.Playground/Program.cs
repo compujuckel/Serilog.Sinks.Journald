@@ -23,7 +23,7 @@ internal static class Program
             log.Error(ex, "Exception thrown");
         }
 
-        var chars = new char[200];
+        var chars = new char[2000];
         chars.AsSpan().Fill('a');
 
         log.Information("{Message}", new string(chars));
@@ -37,6 +37,10 @@ internal static class Program
         log.Debug("huh {List}", new List<string> { "abc", "def", "ghi" });
         
         log.Fatal("Fatal");
+        
+        log.Information("Long: {Long}, Double: {Double}, DateTime: {DateTime}", 1234567890123456789L, 1234567890.123456789, DateTime.Now);
+        
+        log.Information("Long: {Long:00'\n'00}, Double: {Double:F2}, DateTime: {DateTime:U}", 1234567890123456789L, 1234567890.123456789, DateTime.Now);
 
         Console.WriteLine("End");
     }

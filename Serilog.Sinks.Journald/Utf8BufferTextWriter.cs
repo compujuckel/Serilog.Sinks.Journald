@@ -1,20 +1,19 @@
+using System.Buffers;
+using System.Globalization;
 using System.Text;
-using DotNext.Buffers;
 
 namespace Serilog.Sinks.Journald;
 
 internal sealed class Utf8BufferTextWriter : TextWriter
 {
-    private const int MaxChunkLength = 512;
-
     private readonly Encoder _encoder = Encoding.UTF8.GetEncoder();
 
-    public Utf8BufferTextWriter(PoolingArrayBufferWriter<byte> output)
+    public Utf8BufferTextWriter(ArrayBufferWriter<byte> output) : base(CultureInfo.InvariantCulture)
     {
         Output = output;
     }
 
-    public PoolingArrayBufferWriter<byte> Output { get; }
+    public ArrayBufferWriter<byte> Output { get; }
 
     public override Encoding Encoding => Encoding.UTF8;
 
@@ -32,12 +31,10 @@ internal sealed class Utf8BufferTextWriter : TextWriter
         }
     }
 
-    public override void Write(char[]? buffer, int index, int count)
+    public override void Write(char[] buffer, int index, int count)
     {
-        if (buffer is not null)
-        {
-            WriteChars(buffer.AsSpan(index, count));
-        }
+        ArgumentNullException.ThrowIfNull(buffer);
+        WriteChars(buffer.AsSpan(index, count));
     }
 
     public override void Write(ReadOnlySpan<char> buffer)
@@ -54,7 +51,7 @@ internal sealed class Utf8BufferTextWriter : TextWriter
 
     public void Reset()
     {
-        Output.Clear(reuseBuffer: true);
+        Output.ResetWrittenCount();
         _encoder.Reset();
     }
 
@@ -62,9 +59,8 @@ internal sealed class Utf8BufferTextWriter : TextWriter
     {
         while (!chars.IsEmpty)
         {
-            var chunk = chars[..Math.Min(chars.Length, MaxChunkLength)];
-            var destination = Output.GetSpan(Encoding.UTF8.GetMaxByteCount(chunk.Length + 1));
-            _encoder.Convert(chunk, destination, flush: false, out var charsUsed, out var bytesUsed, out _);
+            var destination = Output.GetSpan(16);
+            _encoder.Convert(chars, destination, flush: false, out var charsUsed, out var bytesUsed, out _);
             Output.Advance(bytesUsed);
             chars = chars[charsUsed..];
         }
