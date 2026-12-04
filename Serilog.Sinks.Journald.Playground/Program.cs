@@ -23,10 +23,7 @@ internal static class Program
             log.Error(ex, "Exception thrown");
         }
 
-        var chars = new char[2000];
-        chars.AsSpan().Fill('a');
-
-        log.Information("{Message}", new string(chars));
+        log.Information("{MyMessage}", new string('x', 128 * 1024));
 
         log.Verbose("Verbose");
         log.Debug("Debug");

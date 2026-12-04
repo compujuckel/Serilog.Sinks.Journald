@@ -72,6 +72,28 @@ public sealed class SerilogJournaldSinkFailureTests : IDisposable
         }
     }
 
+    [Fact]
+    public void EmitSucceedsWhenJournaldSocketAppearsAfterConstruction()
+    {
+        var logEvent = new LogEvent(DateTimeOffset.UtcNow, LogEventLevel.Information, null, MessageTemplate.Empty, []);
+        using var sink = new SerilogJournaldSink(_socketPath);
+        Assert.ThrowsAny<SocketException>(() => sink.Emit(logEvent));
+
+        using var server = BindServer(_socketPath);
+        try
+        {
+            sink.Emit(logEvent);
+
+            var buffer = new byte[4096];
+            Assert.True(server.Poll(TimeSpan.FromSeconds(5), SelectMode.SelectRead));
+            Assert.True(server.Receive(buffer) > 0);
+        }
+        finally
+        {
+            File.Delete(_socketPath);
+        }
+    }
+
     private static Socket BindServer(string path)
     {
         var server = new Socket(AddressFamily.Unix, SocketType.Dgram, ProtocolType.Unspecified);

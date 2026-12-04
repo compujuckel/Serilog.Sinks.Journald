@@ -156,6 +156,10 @@ public sealed class JournaldProtocolTests : IDisposable
     [InlineData("a__b", "A_B")]
     [InlineData("trailing-", "TRAILING")]
     [InlineData("naïve", "NA_VE")]
+    [InlineData("1stTry", "PROP_1ST_TRY")]
+    [InlineData("123abc", "PROP_123ABC")]
+    [InlineData("_9lives", "PROP_9LIVES")]
+    [InlineData("7", "PROP_7")]
     public void PropertyNamesAreNormalizedToUpperCaseFieldNames(string propertyName, string expectedFieldName)
     {
         using var sink = CreateSink();
@@ -168,7 +172,6 @@ public sealed class JournaldProtocolTests : IDisposable
     }
 
     [Theory]
-    [InlineData("123abc")]
     [InlineData("---")]
     [InlineData("_")]
     [InlineData("é")]
@@ -449,7 +452,7 @@ public sealed class JournaldProtocolTests : IDisposable
     }
 
     [Fact]
-    public void PropertyNameTruncatedAfterNormalizationKeepsUnderscoreSeparators()
+    public void PropertyNameTruncatedAfterNormalizationKeepsUnderscoreSeparatorsButNoTrailingUnderscore()
     {
         using var sink = CreateSink();
         var logger = CreateLogger(sink);
@@ -458,7 +461,24 @@ public sealed class JournaldProtocolTests : IDisposable
         logger.ForContext(propertyName, "value").Information("message");
 
         var fields = ParseDatagram(Receive());
-        Assert.Equal("value", GetSingleValue(fields, string.Concat(Enumerable.Repeat("A_", 32))));
+        Assert.Equal("value", GetSingleValue(fields, string.Concat(Enumerable.Repeat("A_", 31)) + "A"));
+    }
+
+    [Fact]
+    public void PropertyNamesCollidingAfterNormalizationAreSentAsMultiValueField()
+    {
+        using var sink = CreateSink();
+        var logger = CreateLogger(sink);
+
+        logger
+            .ForContext("fooBar", "first")
+            .ForContext("foo_bar", "second")
+            .ForContext("FOO-BAR", "third")
+            .Information("message");
+
+        var fields = ParseDatagram(Receive());
+        var values = fields.Where(field => field.Name == "FOO_BAR").Select(field => Encoding.UTF8.GetString(field.Value));
+        Assert.Equal(["first", "second", "third"], values.Order());
     }
 
     [Fact]
