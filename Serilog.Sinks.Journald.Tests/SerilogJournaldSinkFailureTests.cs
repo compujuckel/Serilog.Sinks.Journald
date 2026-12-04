@@ -23,20 +23,60 @@ public sealed class SerilogJournaldSinkFailureTests : IDisposable
     [Fact]
     public void ConstructionDoesNotThrowWhenSocketDoesNotExist()
     {
-        using var sink = new SerilogJournaldSink(_socketPath);
+        var exception = Record.Exception(() =>
+        {
+            using var sink = new SerilogJournaldSink(_socketPath);
+        });
 
-        Assert.Contains("journald", _selfLog.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Null(exception);
     }
 
     [Fact]
-    public void EmitIsNoOpWhenSocketCannotBeConnected()
+    public void EmitThrowsWhenSocketDoesNotExist()
     {
         using var sink = new SerilogJournaldSink(_socketPath);
         var logEvent = new LogEvent(DateTimeOffset.UtcNow, LogEventLevel.Information, null, MessageTemplate.Empty, []);
 
-        var exception = Record.Exception(() => sink.Emit(logEvent));
+        Assert.ThrowsAny<SocketException>(() => sink.Emit(logEvent));
+    }
 
-        Assert.Null(exception);
+    [Fact]
+    public void EmitSucceedsAfterJournaldSocketIsRecreated()
+    {
+        var serverPath = Path.Combine(Path.GetTempPath(), $"journald-restart-{Guid.NewGuid():N}.sock");
+        var logEvent = new LogEvent(DateTimeOffset.UtcNow, LogEventLevel.Information, null, MessageTemplate.Empty, []);
+        Socket? server = null;
+
+        try
+        {
+            server = BindServer(serverPath);
+            using var sink = new SerilogJournaldSink(serverPath);
+            sink.Emit(logEvent);
+
+            // Simulate a journald restart: the old socket goes away and a new one is created at the same path.
+            server.Dispose();
+            File.Delete(serverPath);
+            Assert.ThrowsAny<SocketException>(() => sink.Emit(logEvent));
+
+            server = BindServer(serverPath);
+            sink.Emit(logEvent);
+
+            var buffer = new byte[4096];
+            Assert.True(server.Poll(TimeSpan.FromSeconds(5), SelectMode.SelectRead));
+            Assert.True(server.Receive(buffer) > 0);
+        }
+        finally
+        {
+            server?.Dispose();
+            File.Delete(serverPath);
+        }
+    }
+
+    private static Socket BindServer(string path)
+    {
+        var server = new Socket(AddressFamily.Unix, SocketType.Dgram, ProtocolType.Unspecified);
+        server.Bind(new UnixDomainSocketEndPoint(path));
+        return server;
     }
 
     [Fact]

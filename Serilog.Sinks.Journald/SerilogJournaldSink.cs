@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Net;
 using System.Net.Sockets;
 using Serilog.Core;
 using Serilog.Debugging;
@@ -26,11 +27,14 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
     private static readonly JsonValueFormatter JsonFormatter = new();
 
     private readonly Socket? _socket;
+    private readonly UnixDomainSocketEndPoint? _endpoint;
 
     /// <summary>
-    /// Creates a sink that connects to the journald socket at <c>/run/systemd/journal/socket</c>.
+    /// Creates a sink that sends datagrams to the journald socket at <c>/run/systemd/journal/socket</c>.
+    /// The socket is not connected; the destination is supplied on every send (like <c>sd_journal_sendv</c> does),
+    /// so the sink keeps working when journald restarts and recreates its socket.
     /// If journald is not reachable (for example in containers, WSL, macOS or non-systemd distributions),
-    /// the failure is reported to <see cref="SelfLog"/> and the sink silently discards all events.
+    /// sending fails and the exception is thrown from <see cref="Emit"/> so that Serilog reports it to <see cref="SelfLog"/>.
     /// </summary>
     public SerilogJournaldSink()
         : this(JournalSocketPath)
@@ -39,17 +43,15 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
 
     internal SerilogJournaldSink(string socketPath)
     {
-        Socket? socket = null;
         try
         {
-            socket = new Socket(AddressFamily.Unix, SocketType.Dgram, ProtocolType.Unspecified);
-            socket.Connect(new UnixDomainSocketEndPoint(socketPath));
-            _socket = socket;
+            _endpoint = new UnixDomainSocketEndPoint(socketPath);
+            _socket = new Socket(AddressFamily.Unix, SocketType.Dgram, ProtocolType.Unspecified);
         }
         catch (Exception ex)
         {
-            socket?.Dispose();
-            SelfLog.WriteLine("Serilog.Sinks.Journald: unable to connect to the journald socket '{0}', events will be discarded: {1}", socketPath, ex);
+            _endpoint = null;
+            SelfLog.WriteLine("Serilog.Sinks.Journald: unable to create a socket for journald at '{0}', events will be discarded: {1}", socketPath, ex);
         }
     }
 
@@ -226,21 +228,23 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
     }
 
     /// <summary>
-    /// Sends a log event to the journal as a single datagram. Does nothing if the sink could not connect to journald;
-    /// send failures are thrown so that Serilog can report them to <see cref="SelfLog"/>.
+    /// Sends a log event to the journal as a single datagram. Does nothing if the sink could not create its socket;
+    /// send failures (for example while journald is not running) are thrown so that Serilog can report them to <see cref="SelfLog"/>.
+    /// Later events succeed again once journald is reachable.
     /// </summary>
     /// <param name="logEvent">The log event to write.</param>
     public void Emit(LogEvent logEvent)
     {
         var socket = _socket;
-        if (socket is null) return;
+        var endpoint = _endpoint;
+        if (socket is null || endpoint is null) return;
 
         var writer = _cachedWriter ?? new Utf8BufferTextWriter(new ArrayBufferWriter<byte>());
         _cachedWriter = null;
 
         try
         {
-            EmitCore(writer, logEvent, socket);
+            EmitCore(writer, logEvent, socket, endpoint);
         }
         finally
         {
@@ -249,7 +253,7 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
         }
     }
 
-    private static void EmitCore(Utf8BufferTextWriter writer, LogEvent logEvent, Socket socket)
+    private static void EmitCore(Utf8BufferTextWriter writer, LogEvent logEvent, Socket socket, EndPoint endpoint)
     {
         var buffer = writer.Output;
 
@@ -278,11 +282,11 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
             }
         }
 
-        socket.Send(buffer.WrittenMemory.Span);
+        socket.SendTo(buffer.WrittenSpan, SocketFlags.None, endpoint);
     }
 
     /// <summary>
-    /// Closes the connection to the journald socket.
+    /// Closes the socket used to send to journald.
     /// </summary>
     public void Dispose()
     {
