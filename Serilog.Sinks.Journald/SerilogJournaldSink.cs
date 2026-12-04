@@ -221,7 +221,7 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
     /// <summary>
     /// Sends a log event to the journal as a single datagram. If the datagram is too large to be sent (<c>EMSGSIZE</c>),
     /// the payload is written to a sealed memfd and the file descriptor is sent instead.
-    /// Does nothing if the sink could not create its socket;
+    /// Does nothing if the journald socket path is invalid;
     /// send failures (for example while journald is not running) are thrown so that Serilog can report them to <see cref="SelfLog"/>.
     /// Later events succeed again once journald is reachable.
     /// </summary>
@@ -267,21 +267,36 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
         WritePropertyString(writer, "MESSAGE_TEMPLATE"u8, logEvent.MessageTemplate.Text);
 
         Span<byte> fieldName = stackalloc byte[PropertyNames.MaxFieldNameLength];
-        
-        // Doing this cast saves an enumerator allocation
-        var propDict = (Dictionary<string, LogEventPropertyValue>)logEvent.Properties;
-        foreach (var property in propDict)
-        {
-            var length = PropertyNames.Normalize(property.Key, fieldName);
-            if (length == 0 || PropertyNames.IsReserved(fieldName[..length]))
-            {
-                continue;
-            }
 
-            WriteField(writer, fieldName[..length], property.Value);
+        // Serilog stores properties in a Dictionary, enumerating it directly saves an enumerator allocation.
+        // Fall back to the interface enumerator if that ever changes.
+        if (logEvent.Properties is Dictionary<string, LogEventPropertyValue> propDict)
+        {
+            foreach (var property in propDict)
+            {
+                WriteProperty(writer, property.Key, property.Value, fieldName);
+            }
+        }
+        else
+        {
+            foreach (var property in logEvent.Properties)
+            {
+                WriteProperty(writer, property.Key, property.Value, fieldName);
+            }
         }
 
         SendDatagram(buffer.WrittenSpan);
+    }
+
+    private static void WriteProperty(Utf8BufferTextWriter writer, string name, LogEventPropertyValue value, Span<byte> fieldName)
+    {
+        var length = PropertyNames.Normalize(name, fieldName);
+        if (length == 0)
+        {
+            return;
+        }
+
+        WriteField(writer, fieldName[..length], value);
     }
 
     private void SendDatagram(ReadOnlySpan<byte> payload)

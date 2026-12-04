@@ -30,6 +30,7 @@ Each log event becomes one journal entry:
 - `PRIORITY` is the syslog severity mapped from the Serilog level.
 - `EXCEPTION` and `MESSAGE_TEMPLATE` are sent when they have a value.
 - Each property becomes an upper-case field, for example `ClientName` becomes `CLIENT_NAME`.
+- Properties whose name starts with a digit or clashes with a field the sink writes (`Message`, `Priority`, `Exception`, `MessageTemplate`) get a `PROP_` prefix, for example `Message` becomes `PROP_MESSAGE`.
 
 ### Severity mapping
 

@@ -72,8 +72,7 @@ public sealed class JournaldProtocolTests : IDisposable
     }
 
     [Fact]
-    // TODO this test no longer makes sense since we always use length-prefixed properties
-    public void FieldWithoutNewlineUsesAssignmentSerialization()
+    public void FieldWithoutNewlineIsAlsoSentAsLengthPrefixedField()
     {
         using var sink = CreateSink();
         var logger = CreateLogger(sink);
@@ -108,8 +107,7 @@ public sealed class JournaldProtocolTests : IDisposable
     }
 
     [Fact]
-    // TODO this test no longer makes sense since we always use length-prefixed properties
-    public void EmptyValueIsSentAsAssignmentWithNoValue()
+    public void EmptyValueIsSentAsLengthPrefixedFieldWithZeroLength()
     {
         using var sink = CreateSink();
         var logger = CreateLogger(sink);
@@ -244,10 +242,16 @@ public sealed class JournaldProtocolTests : IDisposable
             .Information("message");
 
         var fields = ParseDatagram(Receive());
-        Assert.Equal(new[] { "PRIORITY", "MESSAGE", "MESSAGE_TEMPLATE" }, fields.Select(f => f.Name).ToArray());
+        Assert.Equal(
+            new[] { "MESSAGE", "MESSAGE_TEMPLATE", "PRIORITY", "PROP_EXCEPTION", "PROP_MESSAGE", "PROP_MESSAGE_TEMPLATE", "PROP_PRIORITY" },
+            fields.Select(f => f.Name).Order(StringComparer.Ordinal).ToArray());
         Assert.Equal("message", GetSingleValue(fields, "MESSAGE"));
         Assert.Equal("6", GetSingleValue(fields, "PRIORITY"));
         Assert.Equal("message", GetSingleValue(fields, "MESSAGE_TEMPLATE"));
+        Assert.Equal("overridden", GetSingleValue(fields, "PROP_MESSAGE"));
+        Assert.Equal("1", GetSingleValue(fields, "PROP_PRIORITY"));
+        Assert.Equal("overridden", GetSingleValue(fields, "PROP_EXCEPTION"));
+        Assert.Equal("overridden", GetSingleValue(fields, "PROP_MESSAGE_TEMPLATE"));
     }
 
     [Fact]
