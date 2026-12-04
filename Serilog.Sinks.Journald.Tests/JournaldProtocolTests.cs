@@ -672,6 +672,49 @@ public sealed class JournaldProtocolTests : IDisposable
         return char.IsHighSurrogate(text[^1]) ? text[..^1] : text;
     }
 
+    [Fact]
+    public void EventLargerThanSocketSendBufferIsSentThroughSealedMemfd()
+    {
+        using var sink = CreateSink();
+        var logger = CreateLogger(sink);
+        var text = new string('x', 1024 * 1024);
+
+        logger.Information("{Big}", text);
+
+        var (datagram, fileDescriptor) = FileDescriptorReceiver.Receive(_server);
+        using (fileDescriptor)
+        {
+            Assert.Empty(datagram);
+            Assert.NotNull(fileDescriptor);
+
+            const int sealSeal = 1, sealShrink = 2, sealGrow = 4, sealWrite = 8;
+            Assert.Equal(sealSeal | sealShrink | sealGrow | sealWrite, FileDescriptorReceiver.GetSeals(fileDescriptor));
+
+            var fields = ParseDatagram(FileDescriptorReceiver.ReadAll(fileDescriptor));
+            Assert.Equal(text, GetSingleValue(fields, "MESSAGE"));
+            Assert.Equal(text, GetSingleValue(fields, "BIG"));
+            Assert.Equal("{Big}", GetSingleValue(fields, "MESSAGE_TEMPLATE"));
+            Assert.Equal("6", GetSingleValue(fields, "PRIORITY"));
+        }
+    }
+
+    [Fact]
+    public void SmallEventIsSentInline()
+    {
+        using var sink = new SerilogJournaldSink(_socketPath);
+        var logger = CreateLogger(sink);
+        var text = new string('z', 1000);
+
+        logger.Information(text);
+
+        var (datagram, fileDescriptor) = FileDescriptorReceiver.Receive(_server);
+        using (fileDescriptor)
+        {
+            Assert.Null(fileDescriptor);
+            Assert.Equal(text, GetSingleValue(ParseDatagram(datagram), "MESSAGE"));
+        }
+    }
+
     private SerilogJournaldSink CreateSink()
     {
         return new SerilogJournaldSink(_socketPath);

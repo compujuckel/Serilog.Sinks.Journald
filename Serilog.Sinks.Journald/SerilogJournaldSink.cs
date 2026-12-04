@@ -19,6 +19,7 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
 {
     private const string JournalSocketPath = "/run/systemd/journal/socket";
     private const int MaxFieldNameLength = 64;
+    private const int MaxCachedBufferCapacity = 131072;
 
     [ThreadStatic]
     private static Utf8BufferTextWriter? _cachedWriter;
@@ -27,7 +28,7 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
     private static readonly JsonValueFormatter JsonFormatter = new();
 
     private readonly Socket? _socket;
-    private readonly UnixDomainSocketEndPoint? _endpoint;
+    private readonly SocketAddress? _address;
 
     /// <summary>
     /// Creates a sink that sends datagrams to the journald socket at <c>/run/systemd/journal/socket</c>.
@@ -35,6 +36,7 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
     /// so the sink keeps working when journald restarts and recreates its socket.
     /// If journald is not reachable (for example in containers, WSL, macOS or non-systemd distributions),
     /// sending fails and the exception is thrown from <see cref="Emit"/> so that Serilog reports it to <see cref="SelfLog"/>.
+    /// Events that are too large for a single datagram (<c>EMSGSIZE</c>) are passed to journald through a sealed memfd, like <c>sd_journal_sendv</c> does.
     /// </summary>
     public SerilogJournaldSink()
         : this(JournalSocketPath)
@@ -45,12 +47,12 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
     {
         try
         {
-            _endpoint = new UnixDomainSocketEndPoint(socketPath);
+            _address = new UnixDomainSocketEndPoint(socketPath).Serialize();
             _socket = new Socket(AddressFamily.Unix, SocketType.Dgram, ProtocolType.Unspecified);
         }
         catch (Exception ex)
         {
-            _endpoint = null;
+            _address = null;
             SelfLog.WriteLine("Serilog.Sinks.Journald: unable to create a socket for journald at '{0}', events will be discarded: {1}", socketPath, ex);
         }
     }
@@ -228,7 +230,9 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
     }
 
     /// <summary>
-    /// Sends a log event to the journal as a single datagram. Does nothing if the sink could not create its socket;
+    /// Sends a log event to the journal as a single datagram. If the datagram is too large to be sent (<c>EMSGSIZE</c>),
+    /// the payload is written to a sealed memfd and the file descriptor is sent instead.
+    /// Does nothing if the sink could not create its socket;
     /// send failures (for example while journald is not running) are thrown so that Serilog can report them to <see cref="SelfLog"/>.
     /// Later events succeed again once journald is reachable.
     /// </summary>
@@ -236,24 +240,28 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
     public void Emit(LogEvent logEvent)
     {
         var socket = _socket;
-        var endpoint = _endpoint;
-        if (socket is null || endpoint is null) return;
+        var address = _address;
+        if (socket is null || address is null) return;
 
         var writer = _cachedWriter ?? new Utf8BufferTextWriter(new ArrayBufferWriter<byte>());
         _cachedWriter = null;
 
         try
         {
-            EmitCore(writer, logEvent, socket, endpoint);
+            EmitCore(writer, logEvent, socket, address);
         }
         finally
         {
-            writer.Reset();
-            _cachedWriter = writer;
+            // Don't keep a huge buffer alive after an unusually large event.
+            if (writer.Output.Capacity <= MaxCachedBufferCapacity)
+            {
+                writer.Reset();
+                _cachedWriter = writer;
+            }
         }
     }
 
-    private static void EmitCore(Utf8BufferTextWriter writer, LogEvent logEvent, Socket socket, EndPoint endpoint)
+    private static void EmitCore(Utf8BufferTextWriter writer, LogEvent logEvent, Socket socket, SocketAddress address)
     {
         var buffer = writer.Output;
 
@@ -282,7 +290,14 @@ public sealed class SerilogJournaldSink : ILogEventSink, IDisposable
             }
         }
 
-        socket.SendTo(buffer.WrittenSpan, SocketFlags.None, endpoint);
+        try
+        {
+            socket.SendTo(buffer.WrittenSpan, SocketFlags.None, address);
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.MessageSize)
+        {
+            MemfdSender.Send(socket, address, buffer.WrittenSpan);
+        }
     }
 
     /// <summary>
